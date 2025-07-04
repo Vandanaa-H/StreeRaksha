@@ -8,10 +8,11 @@ import os
 import cv2
 import time
 import numpy as np
+import json
 
 
 class AlertSystem:
-    def __init__(self):
+    def __init__(self, firebase_manager=None):
         """Initialize the alert system"""
         # Alert configuration
         self.alert_config = {
@@ -22,6 +23,9 @@ class AlertSystem:
             'RISK_THRESHOLD': 60,     # Minimum risk score to trigger alert
             'FRAME_THRESHOLD': 5      # Number of consecutive frames before alert
         }
+
+        # Firebase manager for incident upload
+        self.firebase_manager = firebase_manager
 
         # Alert levels
         self.alert_levels = {
@@ -298,12 +302,44 @@ class AlertSystem:
 
         return frame
 
-    def save_evidence(self, frame):
-        """Save evidence frame to disk"""
+    def save_evidence(self, frame, alert_message=None, alert_level=None):
+        """Save evidence frame to disk and optionally upload to Firebase"""
+        # Create directory if it doesn't exist
         os.makedirs("evidence", exist_ok=True)
-        evidence_path = os.path.join(
-            "evidence", f"alert_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+
+        # Generate filename with timestamp
+        timestamp = datetime.now()
+        evidence_filename = f"alert_{timestamp.strftime('%Y%m%d_%H%M%S')}.jpg"
+        evidence_path = os.path.join("evidence", evidence_filename)
+
+        # Save image to disk
         cv2.imwrite(evidence_path, frame)
+
+        # Upload to Firebase if manager is available
+        if self.firebase_manager:
+            # Prepare metadata for the evidence
+            metadata = {
+                "timestamp": timestamp.isoformat(),
+                "alert_message": alert_message,
+                "alert_level": alert_level,
+                "location": "Camera 1",  # This would be dynamic in a real setup
+                "filename": evidence_filename
+            }
+
+            # Queue for upload
+            self.firebase_manager.queue_evidence_upload(
+                evidence_path, metadata)
+
+            # Also upload incident data
+            incident_data = {
+                "timestamp": timestamp.isoformat(),
+                "alert_message": alert_message,
+                "alert_level": alert_level,
+                "evidence_path": evidence_path,
+                "location": "Camera 1"
+            }
+            self.firebase_manager.queue_incident_upload(incident_data)
+
         return evidence_path
 
     def check_cooldown(self):
