@@ -10,6 +10,7 @@ Created by: Stree Raksha Team
 import cv2
 import time
 import warnings
+import os
 from datetime import datetime
 
 # Import StreeRaksha modules
@@ -21,6 +22,8 @@ from alert_system import AlertSystem
 from visualizer import Visualizer
 from logger import Logger
 from debugger import Debugger
+from thread_manager import ThreadManager
+from firebase_manager import FirebaseManager
 
 # Suppress warnings
 warnings.filterwarnings("ignore")
@@ -106,11 +109,24 @@ def main():
     # Initialize person tracker
     tracker = PersonTracker()
 
-    # Initialize alert system
-    alert_system = AlertSystem()
+    # Initialize Firebase manager (if config exists)
+    firebase_config_path = os.path.join(
+        os.path.dirname(__file__), 'firebase_config.json')
+    firebase_manager = FirebaseManager(
+        logger, config_path=firebase_config_path)
+
+    # Start Firebase upload thread if initialized
+    if firebase_manager.initialized:
+        firebase_manager.start_upload_thread()
+
+    # Initialize alert system with Firebase manager
+    alert_system = AlertSystem(firebase_manager)
 
     # Initialize visualizer
     visualizer = Visualizer()
+
+    # Add pose analyzer reference to visualizer for multi-threading support
+    visualizer.pose_analyzer = pose_analyzer
 
     try:
         # Initialize YOLO detector
@@ -124,6 +140,18 @@ def main():
         print("Install with: pip install ultralytics")
         return
 
+    # Initialize thread manager
+    thread_manager = ThreadManager(
+        model=model,
+        tracker=tracker,
+        gender_detector=gender_detector,
+        pose_analyzer=pose_analyzer,
+        alert_system=alert_system,
+        visualizer=visualizer,
+        debugger=debugger,
+        logger=logger
+    )
+
     # Connect to camera
     logger.info("Connecting to camera")
     try:
@@ -133,141 +161,45 @@ def main():
         print("Failed to connect to camera. Please check connections and permissions.")
         return
 
-    # Main processing loop
-    frame_count = 0
-    last_alert_time = 0
+    try:
+        # Start thread manager with all threads
+        logger.info("Starting multi-threaded processing")
+        thread_manager.start(cap)
 
-    logger.info("Entering main processing loop")
-    while cap.isOpened():
-        # Read frame
-        ret, frame = cap.read()
+        # Wait for the stop event to be set
+        while not thread_manager.stop_event.is_set():
+            time.sleep(0.1)  # Sleep to reduce CPU usage
 
-        if not ret:
-            logger.warning("Failed to read frame from camera")
-            print("Failed to read frame from camera. Attempting to reconnect...")
-            cap.release()
-            time.sleep(1)
-            try:
-                cap = connect_camera(logger)
-                continue
-            except Exception as e:
-                logger.error(f"Failed to reconnect to camera: {e}")
-                print("Failed to reconnect to camera. Exiting.")
-                break
+            # Handle camera reconnection if needed
+            if not cap.isOpened():
+                logger.warning("Camera disconnected, attempting to reconnect")
+                cap.release()
+                try:
+                    cap = connect_camera(logger)
+                    # Update capture thread with new camera
+                    thread_manager.stop()
+                    thread_manager.start(cap)
+                except Exception as e:
+                    logger.error(f"Failed to reconnect to camera: {e}")
+                    print("Failed to reconnect to camera. Exiting.")
+                    break
 
-        frame_count += 1
-        current_time = datetime.now()
+    except KeyboardInterrupt:
+        logger.info("User interrupted program")
+    except Exception as e:
+        logger.error(f"Error in main loop: {e}")
+        print(f"Error: {e}")
+    finally:
+        # Clean up
+        logger.info("Shutting down StreeRaksha")
+        thread_manager.stop()
 
-        # Process frame with YOLO
-        try:
-            # Detect persons
-            results = model(frame, conf=0.5, classes=0)  # Class 0 is person
+        # Stop Firebase manager if initialized
+        if firebase_manager.initialized:
+            firebase_manager.stop()
 
-            # Extract bounding boxes
-            detections = []
-            for r in results:
-                boxes = r.boxes
-                for box in boxes:
-                    # Get box coordinates
-                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
-                    # Filter valid detections
-                    detections.append((x1, y1, x2, y2))
-            valid_detections = tracker.filter_valid_detections(detections)
-
-            # Apply non-maximum suppression with lower IoU threshold (0.4) as in original code
-            filtered_detections = tracker.non_max_suppression(
-                valid_detections, iou_threshold=0.4)
-
-            # Update person trackers
-            persons = tracker.update_trackers(
-                filtered_detections, frame, gender_detector)
-
-            # Process pose for each person
-            for person in persons:
-                # Extract person data
-                bbox = person['bbox']
-
-                # Detect pose
-                pose_landmarks, pose_analysis = pose_analyzer.detect_pose(
-                    frame, bbox)
-
-                if pose_analysis:
-                    person['pose'] = pose_analysis
-
-                # Draw pose if available
-                if pose_landmarks:
-                    frame = pose_analyzer.draw_pose(frame, pose_landmarks)
-
-            # Calculate risk scores and check for alerts
-            hour = current_time.hour
-            is_night = hour >= 18 or hour < 6
-            females = [p for p in persons if p['gender'] == "Female"]
-            males = [p for p in persons if p['gender'] == "Male"]
-
-            # Process each female to calculate risk
-            for female in females:
-                risk_score = alert_system.calculate_risk_score(
-                    female, females, males, is_night, persons)
-                female['risk_score'] = risk_score
-
-            # Detect alerts
-            alert_detected, alert_message = alert_system.detect_alerts(
-                persons, current_time)
-
-            # Draw visualizations
-            # Draw detection boxes
-            frame = visualizer.draw_detection_boxes(frame, persons)
-
-            # Add risk indicators
-            frame = alert_system.add_risk_indicators(
-                frame, females, males, is_night)
-
-            # Draw statistics
-            frame = visualizer.draw_stats(
-                frame, frame_count, persons, current_time)
-
-            # Handle alerts
-            if alert_detected and time.time() - last_alert_time > alert_system.alert_config['ALERT_COOLDOWN']:
-                last_alert_time = time.time()
-                # Draw alert
-                frame = visualizer.draw_alert(frame, alert_message)
-
-                # Save evidence
-                evidence_path = alert_system.save_evidence(frame)
-                logger.warning(
-                    f"Alert detected: {alert_message}. Evidence saved to {evidence_path}")
-            elif alert_detected:
-                # Show alert but with cooldown
-                frame = visualizer.draw_alert(frame, alert_message)
-
-            # Add debug overlay if needed
-            debug_info = {
-                "Detector": "YOLO",
-                "Detections": len(detections),
-                "Valid Tracks": len(persons),
-                "Night Mode": str(is_night)
-            }
-            frame = debugger.add_debug_overlay(frame, debug_info)
-
-            # Show the result
-            cv2.imshow('StreeRaksha Safety Monitoring', frame)
-
-            # Check for exit keys
-            key = cv2.waitKey(1)
-            if key == 27 or key == ord('q'):  # ESC or 'q' to exit
-                logger.info("User requested exit")
-                break
-
-        except Exception as e:
-            logger.error(f"Error processing frame {frame_count}: {e}")
-            print(f"Error processing frame: {e}")
-            # Save debug frame
-            debugger.save_debug_frame(frame, "error")
-
-    # Clean up
-    logger.info("Shutting down StreeRaksha")
-    cap.release()
-    cv2.destroyAllWindows()
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 def connect_camera(logger):

@@ -11,7 +11,7 @@ from datetime import datetime
 class Visualizer:
     def __init__(self):
         """Initialize the visualizer"""
-        pass
+        self.pose_analyzer = None  # Will be set by main.py for threading support
 
     def draw_detection_boxes(self, frame, persons):
         """Draw detection boxes for all persons"""

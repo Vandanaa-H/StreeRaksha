@@ -18,12 +18,18 @@ StreeRaksha/
 ├── detector.py           # Core detector module (contains StreeRakshaDetector class)
 ├── pose_analyzer.py      # Pose analysis functionality
 ├── gender_detector.py    # Gender detection module
-├── tracker.py            # Person tracking module
+├── tracker.py            # Person tracking module with periodic gender reclassification
+├── thread_manager.py     # Advanced multi-threading functionality with priority queues and adaptive processing
+├── thread_health_monitor.py # Thread health monitoring and performance analytics
+├── priority_queue.py    # Priority-based queues for efficient inter-thread communication
+├── config_manager.py    # Dynamic configuration management for threads
+├── firebase_manager.py   # Firebase integration for backend services
 ├── alert_system.py       # Alert generation and risk assessment
 ├── visualizer.py         # Visualization and UI rendering
 ├── logger.py             # Logging functionality
 ├── debugger.py           # Debug utilities
 ├── reset_camera.py       # Camera reset utility
+├── firebase_config.json  # Firebase configuration (with .example template)
 ├── requirements.txt      # Project dependencies
 ├── yolov8n.pt            # YOLOv8 model file
 ├── evidence/             # Saved evidence images and sensor data
@@ -76,14 +82,24 @@ The system implements an advanced gender reclassification mechanism to improve a
 - User-reported incident tracking
 - Evidence capture and storage for verification
 
-### 5. Actionable Insights Dashboard
+### 5. Advanced Multi-Threading Architecture
+
+- Optimized frame capture, processing, and rendering threads
+- Priority-based queuing with motion detection prioritization
+- Adaptive processing for consistent performance under load
+- Thread health monitoring and performance analytics
+- Dynamic configuration management for thread parameters
+- Efficient resource utilization with thread priority management
+- Real-time performance metrics and bottleneck detection
+
+### 6. Actionable Insights Dashboard
 
 - Real-time alerts for authorities
 - Live feed monitoring
 - Incident logging and response workflow
 - Interactive map visualization
 
-### 6. Mobile App Features
+### 7. Mobile App Features
 
 - Quick SOS button with location sharing
 - Customizable alert settings
@@ -104,6 +120,14 @@ The system implements an advanced gender reclassification mechanism to improve a
 - YOLO (You Only Look Once)
 - MediaPipe
 - MobileNetV2
+
+### Multi-Threading & Performance
+
+- Priority-based task scheduling
+- Advanced thread synchronization with queues
+- Real-time thread health monitoring
+- Adaptive processing for resource optimization
+- Performance metrics collection and analysis
 
 ### IoT & Edge
 
