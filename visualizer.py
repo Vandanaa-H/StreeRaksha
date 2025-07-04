@@ -59,8 +59,8 @@ class Visualizer:
 
         return frame
 
-    def draw_stats(self, frame, frame_count, persons, current_time=None):
-        """Draw statistics overlay"""
+    def draw_stats(self, frame, frame_count, persons, current_time=None, latency=None):
+        """Draw statistics overlay with optional latency information"""
         if current_time is None:
             current_time = datetime.now()
 
@@ -79,6 +79,11 @@ class Visualizer:
             f"Male: {len(males)}",
             f"Time: {current_time.strftime('%H:%M:%S')}"
         ]
+
+        # Add latency information if available
+        if latency is not None:
+            latency_ms = latency * 1000  # Convert to milliseconds
+            stats_text.append(f"Latency: {latency_ms:.1f}ms")
 
         # Draw stats at the bottom of the frame
         for i, text in enumerate(stats_text):

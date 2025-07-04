@@ -73,8 +73,8 @@ def main():
                         help='Path to custom config file')
     parser.add_argument('--max-fps', type=int,
                         help='Maximum frames per second')
-    parser.add_argument('--performance', choices=['low', 'medium', 'high', 'realtime'], default='medium',
-                        help='Performance mode: low, medium, high, or realtime (lowest latency)')
+    parser.add_argument('--performance', choices=['low', 'medium', 'high', 'realtime', 'ultralow'], default='medium',
+                        help='Performance mode: low, medium, high, realtime, or ultralow (minimum latency)')
 
     args = parser.parse_args()
 
@@ -159,6 +159,35 @@ def main():
         config["detection"]["model_confidence"] = 0.6
         # Add a note about realtime mode
         print("\n[REALTIME MODE] Prioritizing low latency over quality and accuracy.")
+    elif args.performance == 'ultralow':
+        # Ultra-low latency mode - absolute minimal processing delay
+        # Reduced resolution for faster processing
+        config["camera"]["width"] = 416
+        config["camera"]["height"] = 320
+        # Higher capture rate to get freshest frames
+        config["camera"]["fps"] = 60
+        config["threading"]["max_fps"] = 60
+        # Minimum queue size for direct frame transfer
+        config["threading"]["frame_queue_size"] = 1
+        config["threading"]["result_queue_size"] = 1
+        # Higher confidence threshold for faster detections
+        config["detection"]["model_confidence"] = 0.75
+        # Skip all non-essential processing
+        if "processing" not in config:
+            config["processing"] = {}
+        config["processing"]["skip_gender_detection"] = True
+        config["processing"]["minimal_tracking"] = True
+        config["processing"]["skip_pose_estimation"] = True
+        config["processing"]["direct_rendering"] = True
+        # Enable zero-copy frame transfers
+        config["processing"]["zero_copy_mode"] = True
+        # Reduce visualization overhead
+        config["processing"]["minimal_visualization"] = True
+        # Allow early detection termination
+        config["processing"]["early_exit_detection"] = True
+        # Only process the largest detection
+        config["processing"]["max_detections"] = 1
+        print("\n[ULTRA-LOW LATENCY MODE] Sacrificing features for sub-0.5s delay.")
 
     # Save the config for future use
     try:

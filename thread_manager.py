@@ -81,104 +81,145 @@ class FrameCapture(threading.Thread):
                 pass  # Some cameras don't support setting FPS
 
     def run(self):
-        """Main method for frame capture thread with FPS control and priority frame handling"""
+        """Main method for frame capture thread with optimized ultra-low latency mode"""
         self.logger.info("Frame capture thread started")
         last_log_time = time.time()
         frame_interval = 0 if self.max_fps <= 0 else 1.0 / self.max_fps
         skip_counter = 0  # Counter to track consecutive skips
 
+        # For ultra-low latency: check for zero-copy mode setting
+        config = getattr(self, 'config', {})
+        processing_config = config.get('processing', {})
+        zero_copy_mode = processing_config.get('zero_copy_mode', False)
+        is_ultra_low = self.max_queue_size == 1
+
+        # Ensure we get frames as fast as possible in ultra-low mode
+        if is_ultra_low:
+            try:
+                # Request max camera FPS to minimize latency
+                self.cap.set(cv2.CAP_PROP_FPS, 60)
+                # Minimize buffer size to get freshest frame
+                self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception as e:
+                self.logger.warning(f"Could not optimize camera settings: {e}")
+
         while not self.stop_event.is_set():
             current_time = time.time()
 
-            # FPS limiting if enabled
+            # Optimized FPS limiting with reduced sleep time
             if frame_interval > 0:
                 time_since_last_frame = current_time - self.last_frame_time
                 if time_since_last_frame < frame_interval:
                     # Wait until it's time for the next frame
                     sleep_time = frame_interval - time_since_last_frame
-                    # Sleep at most 5ms to check stop_event (reduced from 10ms)
-                    time.sleep(min(sleep_time, 0.005))
+                    # Use much shorter sleep in ultra-low mode (0.001s instead of 0.005s)
+                    max_sleep = 0.001 if is_ultra_low else 0.005
+                    time.sleep(min(sleep_time, max_sleep))
                     continue
 
             # Check queue size to decide frame handling strategy
             queue_size = self.frame_queue.qsize()
-            queue_ratio = queue_size / self.max_queue_size
+            queue_ratio = queue_size / max(1, self.max_queue_size)
 
-            # Skip frames more aggressively when queue is filling up
-            if queue_ratio > 0.7:
+            # Ultra-low latency mode - aggressive frame skipping
+            if is_ultra_low:
+                # First, always drain camera buffer to get freshest frame possible
+                while self.cap.grab():
+                    # Keep grabbing frames to empty the buffer until no more available
+                    # This gets us the most recent frame with lowest latency
+                    pass
+
+                # In direct transfer mode, only capture when queue is empty
+                if queue_size > 0:
+                    # No sleep - just loop back and check stop event
+                    continue
+            # Normal strategy for larger queues
+            elif queue_ratio > 0.5:  # Lower threshold for more aggressive skipping
                 skip_counter += 1
-                # Skip more frames as queue fills up
-                if skip_counter < int(queue_ratio * 5):
+                # More aggressive skipping formula - skip more frames as queue fills up
+                # Even more aggressive formula (was 3)
+                if skip_counter < int(queue_ratio * 4):
                     # Drain one frame from camera to keep timestamps current
                     self.cap.grab()
-                    # Short sleep to allow processing thread to catch up
-                    time.sleep(0.001)
                     continue
                 else:
                     skip_counter = 0  # Reset counter to allow a frame through
             else:
                 skip_counter = 0  # Reset counter when queue is not full
 
-            if isinstance(self.frame_queue, PrioritizedFrameQueue):
-                # If using our enhanced queue
-                if queue_size < self.max_queue_size:
-                    ret, frame = self.cap.read()
+            # Check if we should be reading a frame
+            if queue_size < self.max_queue_size:
+                # Read frame from camera with optimized handling
+                ret, frame = self.cap.read()
 
-                    if not ret:
-                        self.logger.warning("Failed to read frame from camera")
-                        time.sleep(0.5)
-                        continue
+                if not ret:
+                    self.logger.warning("Failed to read frame from camera")
+                    # Shorter recovery time in ultra-low mode
+                    time.sleep(0.1 if is_ultra_low else 0.5)
+                    continue
 
-                    timestamp = datetime.now()
-                    self.frame_count += 1
-                    self.last_frame_time = time.time()
+                timestamp = datetime.now()
+                self.frame_count += 1
+                self.last_frame_time = time.time()
 
-                    # Calculate FPS every second
-                    if current_time - last_log_time >= 1.0:
-                        self.fps = self.frame_count / \
-                            (current_time - self.start_time)
-                        last_log_time = current_time
+                # Calculate FPS every second
+                if current_time - last_log_time >= 1.0:
+                    self.fps = self.frame_count / \
+                        (current_time - self.start_time)
+                    last_log_time = current_time
 
-                    # Use priority queue's specialized frame insertion
+                # Special handling for ultra-low latency mode
+                if is_ultra_low:
+                    # In ultra-low mode, try to clear the queue first to ensure freshest frame
                     try:
-                        self.frame_queue.put_frame(
-                            frame.copy(), timestamp, self.frame_count, block=False)
-                    except queue.Full:
-                        # If queue is full despite our checks, just grab a frame to keep timestamps current
+                        # Drain the queue first if possible
+                        while not self.frame_queue.empty():
+                            if isinstance(self.frame_queue, PrioritizedFrameQueue):
+                                _ = self.frame_queue.get_nowait()
+                            else:
+                                _ = self.frame_queue.get(block=False)
+                            self.frame_queue.task_done()
+                    except (queue.Empty, AttributeError):
                         pass
+
+                    # Zero-copy mode for minimal latency - don't copy frame unless needed
+                    if zero_copy_mode:
+                        try:
+                            if isinstance(self.frame_queue, PrioritizedFrameQueue):
+                                self.frame_queue.put_frame(
+                                    frame, timestamp, self.frame_count, block=False)
+                            else:
+                                self.frame_queue.put(
+                                    (frame, timestamp, self.frame_count), block=False)
+                        except queue.Full:
+                            pass
+                    else:
+                        # Regular mode with frame copy
+                        try:
+                            if isinstance(self.frame_queue, PrioritizedFrameQueue):
+                                self.frame_queue.put_frame(
+                                    frame.copy(), timestamp, self.frame_count, block=False)
+                            else:
+                                self.frame_queue.put(
+                                    (frame.copy(), timestamp, self.frame_count), block=False)
+                        except queue.Full:
+                            pass
                 else:
-                    # If queue is full, sleep to avoid CPU overuse but for less time
-                    time.sleep(0.005)
+                    # Regular (non-ultra-low) mode handling
+                    try:
+                        if isinstance(self.frame_queue, PrioritizedFrameQueue):
+                            # Use priority queue's specialized frame insertion
+                            self.frame_queue.put_frame(
+                                frame.copy(), timestamp, self.frame_count, block=False)
+                        else:
+                            # Fallback for regular queue
+                            self.frame_queue.put(
+                                (frame.copy(), timestamp, self.frame_count), block=False)
+                    except queue.Full:
+                        pass
             else:
-                # Fallback for regular queue
-                if queue_size < self.max_queue_size:
-                    ret, frame = self.cap.read()
-
-                    if not ret:
-                        self.logger.warning("Failed to read frame from camera")
-                        time.sleep(0.5)
-                        continue
-
-                    timestamp = datetime.now()
-                    self.frame_count += 1
-                    self.last_frame_time = time.time()
-
-                    # Calculate FPS every second
-                    if current_time - last_log_time >= 1.0:
-                        self.fps = self.frame_count / \
-                            (current_time - self.start_time)
-                        last_log_time = current_time
-
-                    # Put frame in regular queue
-                    try:
-                        self.frame_queue.put(
-                            (frame.copy(), timestamp, self.frame_count), block=False)
-                    except queue.Full:
-                        # If queue is full despite our checks, just drop the frame
-                        pass
-                else:
-                    # If queue is full, sleep to avoid CPU overuse but for less time
-                    time.sleep(0.005)
+                # If queue is full, sleep to avoid CPU overuse but for much less time in ultra-low mode
+                time.sleep(0.001 if is_ultra_low else 0.005)
 
         self.logger.info("Frame capture thread stopped")
 
@@ -263,12 +304,41 @@ class ProcessingThread(threading.Thread):
                 # Calculate frame age (how long it's been in the queue)
                 frame_age = time.time() - timestamp.timestamp()
 
-                # Check if frame is stale
-                is_stale = frame_age > frame_age_threshold
+                # Check if frame is stale - use much stricter threshold for ultralow mode
+                # Make ultra-low mode reject frames after just 0.05s (down from 0.1s)
+                frame_age_threshold_actual = 0.05 if self.max_queue_size == 1 else frame_age_threshold
+                is_stale = frame_age > frame_age_threshold_actual
+
+                # Get processing flags
+                config = getattr(self, 'config', {})
+                processing_config = config.get('processing', {})
+
+                # Check for ultra-low latency mode (queue size == 1)
+                if self.max_queue_size == 1:
+                    # In ultra-low latency mode, process minimally for speed
+                    skip_gender_detection = True
+                    skip_pose_estimation = True
+                    minimal_tracking = True
+                    early_exit_detection = processing_config.get(
+                        'early_exit_detection', True)
+                    max_detections = processing_config.get('max_detections', 1)
+                    zero_copy_mode = processing_config.get(
+                        'zero_copy_mode', False)
+                else:
+                    # Get processing flags from configuration
+                    skip_gender_detection = processing_config.get(
+                        'skip_gender_detection', False)
+                    skip_pose_estimation = processing_config.get(
+                        'skip_pose_estimation', False)
+                    minimal_tracking = processing_config.get(
+                        'minimal_tracking', False)
+                    early_exit_detection = False
+                    max_detections = None
+                    zero_copy_mode = False
 
                 # More aggressive frame skipping in adaptive mode
                 # Skip frames that are stale or have low motion, unless it's been too many skips
-                if self.adaptive_mode:
+                if self.adaptive_mode and self.max_queue_size > 1:  # Don't skip in ultra-low mode
                     skip_this_frame = False
 
                     # Skip stale frames regardless of motion
@@ -277,16 +347,32 @@ class ProcessingThread(threading.Thread):
                     # Skip low motion frames if we haven't skipped too many
                     elif motion_score < 0.15 and self.adaptive_skip_count < max_skip_ratio * queue_size:
                         skip_this_frame = True
-                    # Skip frames to maintain frame age freshness
-                    # Skip every other frame when queue is large
-                    elif queue_size > 10 and (frame_count % 2) == 0:
+                    # Skip frames to maintain frame age freshness - more aggressive (was 2)
+                    # Process every 3rd frame
+                    elif queue_size > 5 and (frame_count % 3) == 0:
                         skip_this_frame = True
+                    # Additional ultra-aggressive skipping when queue is very large
+                    elif queue_size > 8:
+                        # Only process key frames (e.g. 1 in 5) when queue is very full
+                        skip_this_frame = (frame_count % 5) != 0
 
                     if skip_this_frame:
                         self.adaptive_skip_count += 1
                         self.performance_metrics['skipped_frames'] += 1
                         self.frame_queue.task_done()
                         continue
+
+                # Ultra-low mode - special handling for frame freshness
+                if self.max_queue_size == 1 and queue_size > 0:
+                    # In ultra-low mode, if there are more frames in queue after this one,
+                    # skip this frame to process the freshest one
+                    try:
+                        self.adaptive_skip_count += 1
+                        self.performance_metrics['skipped_frames'] += 1
+                        self.frame_queue.task_done()
+                        continue
+                    except:
+                        pass
 
                 # Not skipped - reset skip count and process this frame
                 last_processed_timestamp = time.time()
@@ -295,67 +381,168 @@ class ProcessingThread(threading.Thread):
                 # Time the processing steps
                 start_time = time.time()
 
-                # 1. Object Detection
+                # 1. Object Detection with early exit optimization
                 detection_start = time.time()
-                # Class 0 is person
-                results = self.model(frame, conf=0.5, classes=0)
+                # Use even higher confidence threshold in ultra-low latency mode
+                conf_threshold = 0.75 if self.max_queue_size == 1 else 0.5
+
+                # In ultra-low latency mode with early exit, use a specialized approach
+                if early_exit_detection and self.max_queue_size == 1:
+                    # First try with very high confidence to get quick results
+                    results = self.model(frame, conf=0.85, classes=0)
+                    # If we got a high-confidence detection, use it
+                    if any(len(r.boxes) > 0 for r in results):
+                        # Great! We got a high confidence detection quickly
+                        pass
+                    else:
+                        # No high-confidence detection, try again with normal threshold
+                        results = self.model(
+                            frame, conf=conf_threshold, classes=0)
+                else:
+                    # Standard detection for normal modes
+                    results = self.model(frame, conf=conf_threshold, classes=0)
+
                 detection_time = time.time() - detection_start
 
-                # Extract bounding boxes
+                # Extract bounding boxes with optimization for ultra-low latency
                 detections = []
                 for r in results:
                     boxes = r.boxes
-                    for box in boxes:
-                        # Get box coordinates
-                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
-                        # Filter valid detections
-                        detections.append((x1, y1, x2, y2))
+                    # Further limit detections in ultra-low latency
+                    max_detections_count = max_detections if max_detections else (
+                        1 if self.max_queue_size == 1 else len(boxes))
 
-                # 2. Tracking
+                    # In ultra-low mode, optimize by sorting boxes by size and only processing largest
+                    if self.max_queue_size == 1 and len(boxes) > 1:
+                        # Sort boxes by area (largest first) to prioritize closest people
+                        areas = []
+                        for box in boxes:
+                            x1, y1, x2, y2 = box.xyxy[0].cpu(
+                            ).numpy().astype(int)
+                            area = (x2 - x1) * (y2 - y1)
+                            areas.append((area, box))
+                        areas.sort(reverse=True)  # Sort by area, largest first
+
+                        # Process only the largest boxes
+                        for i, (_, box) in enumerate(areas):
+                            if i >= max_detections_count:
+                                break
+                            x1, y1, x2, y2 = box.xyxy[0].cpu(
+                            ).numpy().astype(int)
+                            detections.append((x1, y1, x2, y2))
+                    else:
+                        # Standard processing for normal mode
+                        for i, box in enumerate(boxes):
+                            if i >= max_detections_count:
+                                break
+                            x1, y1, x2, y2 = box.xyxy[0].cpu(
+                            ).numpy().astype(int)
+                            detections.append((x1, y1, x2, y2))
+
+                # 2. Tracking with ultra-low latency optimizations
                 tracking_start = time.time()
-                valid_detections = self.tracker.filter_valid_detections(
-                    detections)
 
-                # Apply non-maximum suppression
-                filtered_detections = self.tracker.non_max_suppression(
-                    valid_detections, iou_threshold=0.4)
+                # In ultra-low mode with zero-copy, avoid validation completely
+                if self.max_queue_size == 1 and zero_copy_mode:
+                    # Absolute minimal tracking - just keep the boxes
+                    # Take only the first (largest) detection
+                    valid_detections = detections[:1]
+                    filtered_detections = valid_detections
 
-                # Update person trackers
-                persons = self.tracker.update_trackers(
-                    filtered_detections, frame, self.gender_detector)
+                    # Create simplified persons with minimal data
+                    persons = []
+                    for i, bbox in enumerate(filtered_detections):
+                        person = {
+                            'track_id': 1,  # Assign fixed ID in ultra-low mode
+                            'bbox': bbox,
+                            'gender': 'Unknown',
+                            'gender_confidence': 0.0,
+                            'age': 0
+                        }
+                        persons.append(person)
+                else:
+                    # Use simpler validation in minimal tracking mode
+                    if minimal_tracking:
+                        valid_detections = detections  # Skip validation for speed
+                    else:
+                        valid_detections = self.tracker.filter_valid_detections(
+                            detections)
+
+                    # Apply non-maximum suppression - less aggressive in ultra-low latency
+                    # Higher threshold = fewer detections
+                    iou_threshold = 0.6 if self.max_queue_size == 1 else 0.4
+                    filtered_detections = self.tracker.non_max_suppression(
+                        valid_detections, iou_threshold=iou_threshold)
+
+                    # Update person trackers with ultra-low latency optimization
+                    if skip_gender_detection:
+                        # Skip gender detection in ultra-low latency mode
+                        persons = self.tracker.update_trackers(
+                            filtered_detections, frame, None)
+                    else:
+                        persons = self.tracker.update_trackers(
+                            filtered_detections, frame, self.gender_detector)
+
                 tracking_time = time.time() - tracking_start
 
                 # 3. Pose Analysis
                 pose_start = time.time()
-                # Process pose for each person - in adaptive mode, only process the most important ones
-                important_persons = persons
-                if self.adaptive_mode and len(persons) > 3:
-                    # In adaptive mode, only process females and the nearest males
-                    females = [p for p in persons if p['gender'] == "Female"]
-                    males = [p for p in persons if p['gender'] == "Male"]
 
-                    # Sort males by size (closest to camera)
-                    males.sort(key=lambda p: (
-                        p['bbox'][2] - p['bbox'][0]) * (p['bbox'][3] - p['bbox'][1]), reverse=True)
+                # Skip pose analysis entirely in ultra-low latency mode
+                if skip_pose_estimation:
+                    pose_time = 0.0
+                    # Set empty pose fields so downstream code doesn't break
+                    for person in persons:
+                        person['pose'] = {}
+                        person['pose_landmarks'] = []
+                else:
+                    # Process pose for each person - in adaptive mode, only process the most important ones
+                    important_persons = persons
 
-                    # Process all females and only the nearest males
-                    important_persons = females + males[:min(2, len(males))]
+                    # In ultra-low latency or adaptive mode, limit the number of people we analyze
+                    if (self.max_queue_size == 1 or self.adaptive_mode) and len(persons) > 2:
+                        # In ultra-low latency mode, just process the largest person (closest to camera)
+                        if self.max_queue_size == 1:
+                            persons.sort(key=lambda p: (
+                                p['bbox'][2] - p['bbox'][0]) * (p['bbox'][3] - p['bbox'][1]), reverse=True)
+                            important_persons = persons[:1]
+                        # In adaptive mode, prioritize females and the nearest males
+                        else:
+                            females = [p for p in persons if p.get(
+                                'gender') == "Female"]
+                            males = [p for p in persons if p.get(
+                                'gender') == "Male"]
 
-                for person in important_persons:
-                    # Extract person data
-                    bbox = person['bbox']
+                            # Sort males by size (closest to camera)
+                            males.sort(key=lambda p: (
+                                p['bbox'][2] - p['bbox'][0]) * (p['bbox'][3] - p['bbox'][1]), reverse=True)
 
-                    # Detect pose
-                    pose_landmarks, pose_analysis = self.pose_analyzer.detect_pose(
-                        frame, bbox)
+                            # Process all females and only the nearest males
+                            # Only 1 male in adaptive mode
+                            important_persons = females + \
+                                males[:min(1, len(males))]
 
-                    if pose_analysis:
-                        person['pose'] = pose_analysis
+                    for person in important_persons:
+                        # Extract person data
+                        bbox = person['bbox']
 
-                    # Store pose landmarks for visualization
-                    person['pose_landmarks'] = pose_landmarks
+                        # Detect pose
+                        pose_landmarks, pose_analysis = self.pose_analyzer.detect_pose(
+                            frame, bbox)
 
-                pose_time = time.time() - pose_start
+                        if pose_analysis:
+                            person['pose'] = pose_analysis
+
+                        # Store pose landmarks for visualization
+                        person['pose_landmarks'] = pose_landmarks
+
+                    # Set empty pose for unprocessed persons
+                    for person in persons:
+                        if person not in important_persons:
+                            person['pose'] = {}
+                            person['pose_landmarks'] = []
+
+                    pose_time = time.time() - pose_start
 
                 # Update performance metrics
                 self.performance_metrics['detection_time'] = detection_time
@@ -401,11 +588,27 @@ class ProcessingThread(threading.Thread):
                             last_metrics_time = current_time
                             last_frame_count = self.process_count
 
+                # Ultra-low latency: Clear the queue to always show the latest frame
+                if self.max_queue_size == 1:
+                    # In ultra-low latency mode, always clear the queue before adding new frame
+                    try:
+                        while self.result_queue.qsize() > 0:
+                            try:
+                                self.result_queue.get_nowait()  # Clear any pending frames
+                                self.result_queue.task_done()
+                            except:
+                                break
+                    except:
+                        pass
+
                 # Put results in output queue with priority
                 # Give higher priority to frames with people
                 priority = 0 if len(persons) > 0 else 1
 
-                if self.result_queue.qsize() < self.max_queue_size:
+                # In ultra-low latency mode, always try to put frame regardless of queue size
+                should_put_frame = (self.result_queue.qsize() < self.max_queue_size) or (
+                    self.max_queue_size == 1)
+                if should_put_frame:
                     if hasattr(self.result_queue, 'put') and callable(getattr(self.result_queue, 'put')):
                         try:
                             # If using priority queue
@@ -417,9 +620,13 @@ class ProcessingThread(threading.Thread):
                                     block=False
                                 )
                             else:
-                                # Standard queue
-                                self.result_queue.put(
-                                    (frame, timestamp, frame_count, persons, detections), block=False)
+                                # Standard queue - use put_nowait for ultra-low latency mode
+                                if self.max_queue_size == 1:
+                                    self.result_queue.put_nowait(
+                                        (frame, timestamp, frame_count, persons, detections))
+                                else:
+                                    self.result_queue.put(
+                                        (frame, timestamp, frame_count, persons, detections), block=False)
                         except queue.Full:
                             pass  # Skip if queue is full
 
@@ -456,79 +663,174 @@ class RenderingThread(threading.Thread):
         self.start_time = time.time()
 
     def run(self):
-        """Main method for rendering thread"""
+        """Main method for rendering thread with ultra-low latency optimizations"""
         self.logger.info("Rendering thread started")
         last_log_time = time.time()
+        frame_latency = 0  # Track frame latency
+        render_frame_count = 0  # Track rendered frames for FPS calculation
 
         while not self.stop_event.is_set():
             try:
-                # Get processed frame with a timeout
-                frame, timestamp, frame_count, persons, detections = self.result_queue.get(
-                    timeout=0.5)
+                # Check if this is an ultra-low latency configuration
+                is_ultra_low = hasattr(
+                    self.result_queue, 'maxsize') and self.result_queue.maxsize == 1
 
-                # Extract females and males
-                hour = timestamp.hour
-                is_night = hour >= 18 or hour < 6
-                females = [p for p in persons if p['gender'] == "Female"]
-                males = [p for p in persons if p['gender'] == "Male"]
+                # In ultra-low latency mode, try to get newest frame by draining old ones first
+                if is_ultra_low:
+                    # First, try to drain queue to get to newest frame
+                    newest_frame_data = None
+                    try:
+                        while True:
+                            # Keep getting frames until queue is empty
+                            frame_data = self.result_queue.get_nowait()
+                            if newest_frame_data:
+                                # Mark previous frame as done since we're skipping it
+                                self.result_queue.task_done()
+                            newest_frame_data = frame_data
+                    except (queue.Empty, AttributeError):
+                        # Queue is empty or doesn't support get_nowait
+                        if not newest_frame_data:
+                            # If we didn't get any frame, try normal get with minimal timeout
+                            newest_frame_data = self.result_queue.get(
+                                timeout=0.001)
+                        # Process the newest frame we got
+                        frame, timestamp, frame_count, persons, detections = newest_frame_data
+                else:
+                    # Normal mode - just get the next frame with standard timeout
+                    timeout = 0.5
+                    frame, timestamp, frame_count, persons, detections = self.result_queue.get(
+                        timeout=timeout)
 
-                # Process each female to calculate risk
-                for female in females:
-                    risk_score = self.alert_system.calculate_risk_score(
-                        female, females, males, is_night, persons)
-                    female['risk_score'] = risk_score
+                # Calculate and track latency (time from capture to display)
+                current_time = time.time()
+                frame_latency = current_time - timestamp.timestamp()
+                render_frame_count += 1
 
-                # Detect alerts
-                alert_detected, alert_message = self.alert_system.detect_alerts(
-                    persons, timestamp)
+                # Get processing configuration to determine visualization level
+                config = getattr(self, 'config', {})
+                processing_config = config.get('processing', {})
+                minimal_visualization = is_ultra_low and processing_config.get(
+                    'minimal_visualization', False)
 
-                # Draw poses for each person
-                for person in persons:
-                    if 'pose_landmarks' in person and person['pose_landmarks']:
-                        frame = self.visualizer.pose_analyzer.draw_pose(
-                            frame, person['pose_landmarks'])
+                if minimal_visualization:
+                    # Ultra-minimal visualization for maximum speed
+                    # Just draw basic boxes and latency indicator
 
-                # Draw detection boxes
-                frame = self.visualizer.draw_detection_boxes(frame, persons)
+                    # Simplified gender classification
+                    females = [p for p in persons if p.get(
+                        'gender') == "Female"]
+                    males = [p for p in persons if p.get('gender') == "Male"]
 
-                # Add risk indicators
-                frame = self.alert_system.add_risk_indicators(
-                    frame, females, males, is_night)
+                    # Skip risk calculation in ultra-low mode
 
-                # Draw statistics
-                frame = self.visualizer.draw_stats(
-                    frame, frame_count, persons, timestamp)
+                    # No pose drawing in minimal mode
 
-                # Handle alerts
-                if alert_detected and time.time() - self.last_alert_time > self.alert_system.alert_config['ALERT_COOLDOWN']:
-                    self.last_alert_time = time.time()
-                    # Draw alert
-                    frame = self.visualizer.draw_alert(frame, alert_message)
+                    # Basic detection boxes only
+                    frame = self.visualizer.draw_detection_boxes(
+                        frame, persons)
 
-                    # Save evidence with alert details
-                    evidence_path = self.alert_system.save_evidence(
-                        frame, alert_message, "ALERT")
-                    self.logger.warning(
-                        f"Alert detected: {alert_message}. Evidence saved to {evidence_path}")
-                elif alert_detected:
-                    # Show alert but with cooldown
-                    frame = self.visualizer.draw_alert(frame, alert_message)
+                    # No risk indicators in minimal mode
 
-                # Add debug overlay
+                    # Just basic stats
+                    hour = timestamp.hour
+                    is_night = hour >= 18 or hour < 6
+
+                    # Draw latency directly on frame
+                    latency_text = f"Latency: {frame_latency*1000:.1f}ms"
+                    cv2.putText(frame, latency_text, (10, frame.shape[0] - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                else:
+                    # Standard visualization for normal modes
+                    hour = timestamp.hour
+                    is_night = hour >= 18 or hour < 6
+                    females = [p for p in persons if p.get(
+                        'gender') == "Female"]
+                    males = [p for p in persons if p.get('gender') == "Male"]
+
+                    # Process each female to calculate risk
+                    for female in females:
+                        risk_score = self.alert_system.calculate_risk_score(
+                            female, females, males, is_night, persons)
+                        female['risk_score'] = risk_score
+
+                    # Detect alerts
+                    alert_detected, alert_message = self.alert_system.detect_alerts(
+                        persons, timestamp)
+
+                    # Draw poses for each person
+                    for person in persons:
+                        if 'pose_landmarks' in person and person['pose_landmarks']:
+                            frame = self.visualizer.pose_analyzer.draw_pose(
+                                frame, person['pose_landmarks'])
+
+                    # Draw detection boxes
+                    frame = self.visualizer.draw_detection_boxes(
+                        frame, persons)
+
+                    # Add risk indicators
+                    frame = self.alert_system.add_risk_indicators(
+                        frame, females, males, is_night)
+
+                    # Draw statistics with latency info
+                    frame = self.visualizer.draw_stats(
+                        frame, frame_count, persons, timestamp, latency=frame_latency)
+
+                # Handle alerts (minimal or full)
+                if not minimal_visualization:
+                    if alert_detected and time.time() - self.last_alert_time > self.alert_system.alert_config['ALERT_COOLDOWN']:
+                        self.last_alert_time = time.time()
+                        # Draw alert
+                        frame = self.visualizer.draw_alert(
+                            frame, alert_message)
+
+                        # Save evidence with alert details
+                        evidence_path = self.alert_system.save_evidence(
+                            frame, alert_message, "ALERT")
+                        self.logger.warning(
+                            f"Alert detected: {alert_message}. Evidence saved to {evidence_path}")
+                    elif alert_detected:
+                        # Show alert but with cooldown
+                        frame = self.visualizer.draw_alert(
+                            frame, alert_message)
+
+                # Add debug overlay with latency info
                 debug_info = {
                     "Capture FPS": f"{getattr(self, '_capture_fps', 0):.2f}",
                     "Process FPS": f"{getattr(self, '_process_fps', 0):.2f}",
                     "Render FPS": f"{self.fps:.2f}",
+                    # Convert to milliseconds
+                    "Latency": f"{frame_latency*1000:.1f}ms",
                     "Detections": len(detections),
                     "Valid Tracks": len(persons),
                     "Frame Queue": getattr(self, '_frame_q_size', 0),
                     "Result Queue": getattr(self, '_result_q_size', 0),
                     "Night Mode": str(is_night)
                 }
-                frame = self.debugger.add_debug_overlay(frame, debug_info)
 
-                # Show the result
-                cv2.imshow('StreeRaksha Safety Monitoring', frame)
+                # In minimal visualization mode, use a stripped-down debug overlay
+                if minimal_visualization:
+                    # Only show critical performance metrics
+                    minimal_debug = {
+                        "FPS": f"{self.fps:.1f}",
+                        "Latency": f"{frame_latency*1000:.1f}ms"
+                    }
+                    frame = self.debugger.add_debug_overlay(
+                        frame, minimal_debug, position="top-right")
+                else:
+                    # Full debug overlay
+                    frame = self.debugger.add_debug_overlay(frame, debug_info)
+
+                # Show the result - optimize for speed in ultra-low latency mode
+                if is_ultra_low:
+                    # Use WINDOW_AUTOSIZE for faster rendering in ultra-low mode
+                    cv2.namedWindow(
+                        'StreeRaksha Safety Monitoring', cv2.WINDOW_AUTOSIZE)
+                    cv2.imshow('StreeRaksha Safety Monitoring', frame)
+                    # Use shortest possible wait key time in ultra-low latency mode
+                    cv2.waitKey(1)
+                else:
+                    # Normal display for other modes
+                    cv2.imshow('StreeRaksha Safety Monitoring', frame)
 
                 # Calculate rendering FPS
                 self.render_count += 1
