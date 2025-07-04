@@ -7,7 +7,9 @@ evidence/
 # ML Models (large files)
 # *.pt
 # yolov8n.pt
-
+node_modules/
+# Firebase configuration file
+firebase_config.json
 # Python
 __pycache__/
 *.py[cod]
